@@ -144,7 +144,7 @@ def extract_contacts(bio: str) -> Dict[str, Any]:
     }
 
 
-async def run_ytdlp_json(url: str) -> Optional[Dict[str, Any]]:
+async def run_ytdlp_json(url: str) -> tuple[Optional[Dict[str, Any]], str]:
     proc = await asyncio.create_subprocess_exec(
         "yt-dlp",
         "--dump-single-json",
@@ -157,16 +157,17 @@ async def run_ytdlp_json(url: str) -> Optional[Dict[str, Any]]:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
     except asyncio.TimeoutError:
         proc.kill()
-        return None
+        return None, "yt-dlp timed out after 45s"
+    err_text = (stderr or b"").decode("utf-8", errors="ignore").strip()
     if proc.returncode != 0 or not stdout:
-        return None
+        return None, (err_text[:300] or f"yt-dlp exited with code {proc.returncode}")
     try:
-        return json.loads(stdout.decode("utf-8", errors="ignore"))
-    except Exception:
-        return None
+        return json.loads(stdout.decode("utf-8", errors="ignore")), ""
+    except Exception as exc:
+        return None, f"Invalid yt-dlp JSON: {str(exc)[:180]}"
 
 
 async def fetch_tiktok_via_api(url: str) -> Optional[Dict[str, Any]]:
@@ -181,7 +182,7 @@ async def fetch_tiktok_via_api(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def fetch_ig_profile_sync(handle: str) -> Optional[Dict[str, Any]]:
+def fetch_ig_profile_sync(handle: str) -> tuple[Optional[Dict[str, Any]], str]:
     try:
         loader = make_ig_loader()
         profile = instaloader.Profile.from_username(loader.context, handle)
@@ -192,12 +193,12 @@ def fetch_ig_profile_sync(handle: str) -> Optional[Dict[str, Any]]:
             "followers": profile.followers,
             "bio": profile.biography or "",
             "profileUrl": f"https://www.instagram.com/{profile.username}/",
-        }
-    except Exception:
-        return None
+        }, ""
+    except Exception as exc:
+        return None, f"Instaloader profile error: {str(exc)[:220]}"
 
 
-def fetch_ig_hashtag_sync(tag: str, limit: int) -> List[Dict[str, Any]]:
+def fetch_ig_hashtag_sync(tag: str, limit: int) -> tuple[List[Dict[str, Any]], str]:
     results = []
     try:
         loader = make_ig_loader()
@@ -226,9 +227,9 @@ def fetch_ig_hashtag_sync(tag: str, limit: int) -> List[Dict[str, Any]]:
                 "topPostCaption": (post.caption or "")[:120],
                 "engagementRate": er,
             })
-    except Exception:
-        pass
-    return results
+        return results, ""
+    except Exception as exc:
+        return results, f"Instaloader #{tag} error: {str(exc)[:240]}"
 
 
 def build_hashtags(criteria: Dict[str, Any]) -> List[str]:
@@ -295,7 +296,7 @@ async def resolve_videos(req: ResolveRequest):
             results.append({"ok": False, "sourceUrl": url, "directMediaUrl": None, "error": "Invalid URL"})
             continue
 
-        info = await run_ytdlp_json(url)
+        info, ytdlp_err = await run_ytdlp_json(url)
         if info:
             direct = info.get("url")
             if not direct and isinstance(info.get("requested_formats"), list):
@@ -336,7 +337,7 @@ async def resolve_videos(req: ResolveRequest):
                 })
                 continue
 
-        results.append({"ok": False, "sourceUrl": url, "directMediaUrl": None, "error": "Could not extract media"})
+        results.append({"ok": False, "sourceUrl": url, "directMediaUrl": None, "error": ytdlp_err or "Could not extract media"})
     return {"ok": True, "results": results}
 
 
@@ -349,8 +350,9 @@ async def enrich(req: EnrichRequest):
         is_post = any(seg in item.input.lower() for seg in ["/video/", "/reel/", "/p/", "vt.tiktok.com", "vm.tiktok.com"])
 
         try:
+            err_notes: List[str] = []
             if platform == "instagram" and not is_post and handle:
-                prof = await asyncio.to_thread(fetch_ig_profile_sync, handle)
+                prof, ig_err = await asyncio.to_thread(fetch_ig_profile_sync, handle)
                 if prof:
                     results.append({
                         "id": item.id,
@@ -367,14 +369,16 @@ async def enrich(req: EnrichRequest):
                         "message": "Live via Instaloader",
                     })
                     continue
+                if ig_err:
+                    err_notes.append(ig_err)
 
             if item.input.startswith(("http://", "https://")):
-                info = await run_ytdlp_json(item.input)
+                info, ytdlp_err = await run_ytdlp_json(item.input)
                 if info:
                     author = info.get("uploader_id") or info.get("uploader") or handle or None
                     followers = info.get("channel_follower_count")
                     if platform == "instagram" and author and followers is None:
-                        prof = await asyncio.to_thread(fetch_ig_profile_sync, author.lstrip("@"))
+                        prof, _ = await asyncio.to_thread(fetch_ig_profile_sync, author.lstrip("@"))
                         if prof:
                             followers = prof["followers"]
                     results.append({
@@ -401,6 +405,8 @@ async def enrich(req: EnrichRequest):
                         "message": "Live via yt-dlp",
                     })
                     continue
+                if ytdlp_err:
+                    err_notes.append(ytdlp_err)
 
             results.append({
                 "id": item.id,
@@ -408,7 +414,7 @@ async def enrich(req: EnrichRequest):
                 "platform": platform,
                 "status": "partial",
                 "source": "beam_selfhost",
-                "message": "Could not fetch live stats (private, blocked, or rate-limited)",
+                "message": " | ".join(err_notes) if err_notes else "Could not fetch live stats (private, blocked, or rate-limited)",
             })
         except Exception as exc:
             results.append({
@@ -433,11 +439,14 @@ async def scan(req: ScanRequest):
     tags = build_hashtags(criteria)
 
     candidates: List[Dict[str, Any]] = []
+    scan_errors: List[str] = []
     seen = set()
 
     if "instagram" in platforms:
         for tag in tags[:2]:
-            found = await asyncio.to_thread(fetch_ig_hashtag_sync, tag, max(10, limit))
+            found, tag_err = await asyncio.to_thread(fetch_ig_hashtag_sync, tag, max(10, limit))
+            if tag_err:
+                scan_errors.append(tag_err)
             for item in found:
                 h = item["handle"]
                 if h.lower() in seen:
@@ -496,5 +505,9 @@ async def scan(req: ScanRequest):
             },
         },
         "candidates": candidates[:limit],
-        "note": f"Found {len(candidates[:limit])} real creator(s) via self-hosted BEAM engine (Instaloader + TikTok API + yt-dlp).",
+        "errors": scan_errors,
+        "note": (
+            f"Found {len(candidates[:limit])} real creator(s) via self-hosted BEAM engine."
+            + (f" Upstream details: {' | '.join(scan_errors)}" if scan_errors else "")
+        ),
     }
