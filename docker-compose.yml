@@ -1,0 +1,21 @@
+services:
+  tiktok-api:
+    image: evil0ctal/douyin_tiktok_download_api:latest
+    container_name: beam-tiktok-api
+    restart: unless-stopped
+    expose:
+      - "80"
+
+  beam-api:
+    build: .
+    container_name: beam-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - TIKTOK_API_URL=http://tiktok-api:80
+      - BEAM_API_KEY=${BEAM_API_KEY:-}
+      - IG_SESSION_FILE=${IG_SESSION_FILE:-}
+    depends_on:
+      - tiktok-api
