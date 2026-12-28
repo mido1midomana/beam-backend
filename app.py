@@ -1,8 +1,10 @@
 import asyncio
 import json
 import os
+import random
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -11,7 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="BEAM Self-Hosted Social Engine", version="1.0.0")
+app = FastAPI(title="BEAM Self-Hosted Social Engine", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -22,6 +24,15 @@ app.add_middleware(
 BEAM_API_KEY = os.getenv("BEAM_API_KEY", "").strip()
 TIKTOK_API_URL = os.getenv("TIKTOK_API_URL", "http://tiktok-api:80").rstrip("/")
 IG_SESSION_FILE = os.getenv("IG_SESSION_FILE", "").strip()
+IG_SESSION_COOKIE = os.getenv("IG_SESSION_COOKIE", "").strip()
+
+PROFILE_CACHE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
+MAX_CONCURRENCY = 3
+
+# In-memory 24h profile cache: key = "platform:handle_lower" -> (expires_at, data_dict)
+_profile_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_last_profile_lookup_ts: float = 0.0
+_rate_limit_lock = asyncio.Lock()
 
 CITY_TAGS = {
     "jeddah": ["jeddah", "جدة"],
@@ -44,11 +55,31 @@ NICHE_TAGS = {
     "lifestyle": ["lifestyle", "لايف_ستايل"],
 }
 
-FEMALE_HINTS = ["أم ", "بنت", "بنات", "مدونة", "مؤثرة", "خبيرة", "ميكب", "فاشنستا", "نورة", "سارة", "رهف", "ريم", "لينا", "دانة", "مها", "أمل", "هند", "شهد", "رغد", "sara", "noura", "reem", "rahaf", "dana", "maha", "amal", "lina", "maya", "wife", "mom", "girl", "woman", "beauty", "makeup"]
-MALE_HINTS = ["أبو ", "شاب", "مدون", "شيف", "محمد", "أحمد", "خالد", "فيصل", "عمر", "عبدالله", "سعود", "تركي", "بدر", "فهد", "mohammed", "ahmed", "khalid", "faisal", "omar", "abdullah", "saud", "turki", "badr", "fahad"]
+FEMALE_HINTS = [
+    "أم ", "بنت", "بنات", "مدونة", "مؤثرة", "خبيرة", "ميكب", "فاشنستا",
+    "نورة", "سارة", "رهف", "ريم", "لينا", "دانة", "مها", "أمل", "هند", "شهد", "رغد",
+    "sara", "noura", "reem", "rahaf", "dana", "maha", "amal", "lina", "maya",
+    "wife", "mom", "girl", "woman", "beauty", "makeup",
+]
+MALE_HINTS = [
+    "أبو ", "شاب", "مدون", "شيف", "محمد", "أحمد", "خالد", "فيصل", "عمر", "عبدالله",
+    "سعود", "تركي", "بدر", "فهد", "mohammed", "ahmed", "khalid", "faisal", "omar",
+    "abdullah", "saud", "turki", "badr", "fahad",
+]
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+}
 
 
-def verify_key(x_api_key: Optional[str] = Header(default=None), authorization: Optional[str] = Header(default=None)):
+def verify_key(
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
     if not BEAM_API_KEY:
         return
     token = (x_api_key or "").strip()
@@ -56,6 +87,35 @@ def verify_key(x_api_key: Optional[str] = Header(default=None), authorization: O
         token = authorization[7:].strip()
     if token != BEAM_API_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _get_cached_profile(platform: str, handle: str) -> Optional[Dict[str, Any]]:
+    key = f"{platform}:{handle.lower().lstrip('@')}"
+    entry = _profile_cache.get(key)
+    if not entry:
+        return None
+    expires_at, data = entry
+    if time.time() > expires_at:
+        _profile_cache.pop(key, None)
+        return None
+    return data
+
+
+def _set_cached_profile(platform: str, handle: str, data: Dict[str, Any]) -> None:
+    key = f"{platform}:{handle.lower().lstrip('@')}"
+    _profile_cache[key] = (time.time() + PROFILE_CACHE_TTL_SECONDS, data)
+
+
+async def _respect_rate_limit() -> None:
+    """Wait a random 2 to 5 seconds between uncached profile lookups."""
+    global _last_profile_lookup_ts
+    async with _rate_limit_lock:
+        now = time.monotonic()
+        wait_target = random.uniform(2.0, 5.0)
+        elapsed = now - _last_profile_lookup_ts
+        if _last_profile_lookup_ts > 0 and elapsed < wait_target:
+            await asyncio.sleep(wait_target - elapsed)
+        _last_profile_lookup_ts = time.monotonic()
 
 
 def make_ig_loader() -> instaloader.Instaloader:
@@ -66,14 +126,35 @@ def make_ig_loader() -> instaloader.Instaloader:
         download_geotags=False,
         download_comments=False,
         save_metadata=False,
+        max_connection_attempts=1,
+        request_timeout=20,
         quiet=True,
     )
-    if IG_SESSION_FILE and os.path.exists(IG_SESSION_FILE):
+    # Optional session cookie from Render env var IG_SESSION_COOKIE (throwaway account only)
+    if IG_SESSION_COOKIE:
+        cookie_str = IG_SESSION_COOKIE.strip()
+        if "=" in cookie_str:
+            for part in cookie_str.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"')
+                if k and v:
+                    loader.context._session.cookies.set(k, v, domain=".instagram.com")
+        else:
+            loader.context._session.cookies.set("sessionid", cookie_str, domain=".instagram.com")
+    elif IG_SESSION_FILE and os.path.exists(IG_SESSION_FILE):
         try:
             loader.load_session_from_file(username="beam", filename=IG_SESSION_FILE)
         except Exception:
             pass
     return loader
+
+
+def _is_rate_limit_or_block(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(tok in low for tok in ["429", "too many requests", "rate limit", "wait a few minutes", "checkpoint", "login required", "403", "forbidden", "blocked"])
 
 
 def parse_compact(val: Any) -> Optional[int]:
@@ -144,7 +225,24 @@ def extract_contacts(bio: str) -> Dict[str, Any]:
     }
 
 
-async def run_ytdlp_json(url: str) -> tuple[Optional[Dict[str, Any]], str]:
+def compute_missing_fields(
+    followers_count: Any,
+    avatar_url: Any,
+    post_stats: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    missing: List[str] = []
+    if followers_count is None:
+        missing.append("followersCount")
+    if not avatar_url:
+        missing.append("avatarUrl")
+    if post_stats is not None:
+        for k in ("viewsCount", "likesCount", "commentsCount", "sharesCount", "savesCount"):
+            if post_stats.get(k) is None:
+                missing.append(k)
+    return missing
+
+
+async def run_ytdlp_json(url: str) -> Tuple[Optional[Dict[str, Any]], str]:
     proc = await asyncio.create_subprocess_exec(
         "yt-dlp",
         "--dump-single-json",
@@ -172,7 +270,7 @@ async def run_ytdlp_json(url: str) -> tuple[Optional[Dict[str, Any]], str]:
 
 async def fetch_tiktok_via_api(url: str) -> Optional[Dict[str, Any]]:
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=15) as client:
             r = await client.get(f"{TIKTOK_API_URL}/api/hybrid/video_data", params={"url": url, "minimal": "false"})
             if r.status_code == 200:
                 payload = r.json()
@@ -182,23 +280,167 @@ async def fetch_tiktok_via_api(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def fetch_ig_profile_sync(handle: str) -> tuple[Optional[Dict[str, Any]], str]:
+async def fetch_tiktok_profile(handle: str) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """Read a public TikTok profile for followers, following, totalLikes, and avatarUrl.
+    Returns (profile_dict_or_None, error_msg, blocked_flag).
+    """
+    clean = handle.strip().lstrip("@")
+    if not clean:
+        return None, "Empty TikTok handle", False
+
+    cached = _get_cached_profile("tiktok", clean)
+    if cached is not None:
+        return cached, "", False
+
+    await _respect_rate_limit()
+    profile_url = f"https://www.tiktok.com/@{clean}"
+
+    # Method 1: Parse public TikTok profile page JSON (__UNIVERSAL_DATA_FOR_REHYDRATION__)
+    try:
+        async with httpx.AsyncClient(headers=BROWSER_HEADERS, follow_redirects=True, timeout=20) as client:
+            r = await client.get(profile_url)
+            if r.status_code == 429 or r.status_code == 403:
+                return None, f"TikTok profile HTTP {r.status_code} (rate-limited or blocked)", True
+            if r.status_code == 200:
+                html = r.text
+                m = re.search(
+                    r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+                    html,
+                    re.S,
+                )
+                if m:
+                    data = json.loads(m.group(1))
+                    scope = data.get("__DEFAULT_SCOPE__", {})
+                    detail = scope.get("webapp.user-detail", {})
+                    user_info = detail.get("userInfo") or {}
+                    user = user_info.get("user") or {}
+                    stats = user_info.get("stats") or {}
+                    if user or stats:
+                        prof = {
+                            "handle": user.get("uniqueId") or clean,
+                            "displayName": user.get("nickname") or clean,
+                            "avatarUrl": user.get("avatarLarger") or user.get("avatarMedium") or user.get("avatarThumb") or None,
+                            "followers": stats.get("followerCount"),
+                            "following": stats.get("followingCount"),
+                            "totalLikes": stats.get("heartCount") if stats.get("heartCount") is not None else stats.get("heart"),
+                            "postCount": stats.get("videoCount"),
+                            "bio": user.get("signature") or "",
+                            "profileUrl": profile_url,
+                            "engagementRate": None,
+                        }
+                        _set_cached_profile("tiktok", clean, prof)
+                        return prof, "", False
+    except Exception as exc:
+        err_msg = str(exc)[:180]
+        if _is_rate_limit_or_block(err_msg):
+            return None, f"TikTok profile blocked: {err_msg}", True
+
+    # Method 2: Try optional local TikTok API service if running
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"{TIKTOK_API_URL}/api/tiktok/web/fetch_user_profile", params={"uniqueId": clean})
+            if r.status_code == 200:
+                payload = r.json()
+                user_info = (payload.get("data") or {}).get("userInfo") or {}
+                user = user_info.get("user") or {}
+                stats = user_info.get("stats") or {}
+                if user or stats:
+                    prof = {
+                        "handle": user.get("uniqueId") or clean,
+                        "displayName": user.get("nickname") or clean,
+                        "avatarUrl": user.get("avatarLarger") or user.get("avatarMedium") or None,
+                        "followers": stats.get("followerCount"),
+                        "following": stats.get("followingCount"),
+                        "totalLikes": stats.get("heartCount") if stats.get("heartCount") is not None else stats.get("heart"),
+                        "postCount": stats.get("videoCount"),
+                        "bio": user.get("signature") or "",
+                        "profileUrl": profile_url,
+                        "engagementRate": None,
+                    }
+                    _set_cached_profile("tiktok", clean, prof)
+                    return prof, "", False
+    except Exception:
+        pass
+
+    # Method 3: yt-dlp flat profile fallback (gives thumbnail/followers when exposed)
+    info, ytdlp_err = await run_ytdlp_json(profile_url)
+    if info:
+        prof = {
+            "handle": info.get("uploader_id") or clean,
+            "displayName": info.get("uploader") or clean,
+            "avatarUrl": info.get("thumbnail") or None,
+            "followers": info.get("channel_follower_count"),
+            "following": None,
+            "totalLikes": None,
+            "postCount": info.get("playlist_count"),
+            "bio": (info.get("description") or "")[:240],
+            "profileUrl": profile_url,
+            "engagementRate": None,
+        }
+        if prof["followers"] is not None or prof["avatarUrl"]:
+            _set_cached_profile("tiktok", clean, prof)
+        return prof, "", False
+
+    return None, (ytdlp_err or "TikTok profile data unavailable"), _is_rate_limit_or_block(ytdlp_err)
+
+
+def _fetch_ig_profile_sync(handle: str, include_er: bool = False) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     try:
         loader = make_ig_loader()
         profile = instaloader.Profile.from_username(loader.context, handle)
+        followers = profile.followers
+        er: Optional[float] = None
+        if include_er and followers and followers > 0:
+            total_likes = 0
+            total_comments = 0
+            post_samples = 0
+            try:
+                for post in profile.get_posts():
+                    total_likes += post.likes or 0
+                    total_comments += post.comments or 0
+                    post_samples += 1
+                    if post_samples >= 10:
+                        break
+                if post_samples > 0:
+                    er = round((((total_likes + total_comments) / post_samples) / followers) * 100, 2)
+            except Exception:
+                # Posts may be unavailable when logged out; leave engagementRate as null
+                er = None
+
         return {
             "handle": profile.username,
             "displayName": profile.full_name or profile.username,
-            "avatarUrl": str(profile.profile_pic_url),
-            "followers": profile.followers,
+            "avatarUrl": str(profile.profile_pic_url) if profile.profile_pic_url else None,
+            "followers": followers,
+            "following": profile.followees,
+            "postCount": profile.mediacount,
+            "totalLikes": None,
             "bio": profile.biography or "",
             "profileUrl": f"https://www.instagram.com/{profile.username}/",
-        }, ""
+            "engagementRate": er,
+        }, "", False
     except Exception as exc:
-        return None, f"Instaloader profile error: {str(exc)[:220]}"
+        msg = f"Instaloader profile error: {str(exc)[:220]}"
+        return None, msg, _is_rate_limit_or_block(msg)
 
 
-def fetch_ig_hashtag_sync(tag: str, limit: int) -> tuple[List[Dict[str, Any]], str]:
+async def fetch_ig_profile(handle: str, include_er: bool = False) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    clean = handle.strip().lstrip("@")
+    if not clean:
+        return None, "Empty Instagram handle", False
+
+    cached = _get_cached_profile("instagram", clean)
+    if cached is not None and (not include_er or cached.get("engagementRate") is not None):
+        return cached, "", False
+
+    await _respect_rate_limit()
+    prof, err, blocked = await asyncio.to_thread(_fetch_ig_profile_sync, clean, include_er)
+    if prof:
+        _set_cached_profile("instagram", clean, prof)
+    return prof, err, blocked
+
+
+def fetch_ig_hashtag_sync(tag: str, limit: int) -> Tuple[List[Dict[str, Any]], str]:
     results = []
     try:
         loader = make_ig_loader()
@@ -211,18 +453,20 @@ def fetch_ig_hashtag_sync(tag: str, limit: int) -> tuple[List[Dict[str, Any]], s
             if owner.username in seen:
                 continue
             seen.add(owner.username)
-            views = getattr(post, "video_view_count", None) or 0
-            likes = post.likes or 0
-            comments = post.comments or 0
-            er = round(((likes + comments) / max(views or owner.followers or 1, 1)) * 100, 1)
+            views = getattr(post, "video_view_count", None)
+            likes = post.likes
+            comments = post.comments
+            er = None
+            if owner.followers and owner.followers > 0 and likes is not None:
+                er = round((((likes or 0) + (comments or 0)) / owner.followers) * 100, 2)
             results.append({
                 "handle": owner.username,
                 "displayName": owner.full_name or owner.username,
-                "avatarUrl": str(owner.profile_pic_url),
+                "avatarUrl": str(owner.profile_pic_url) if owner.profile_pic_url else None,
                 "followers": owner.followers,
                 "bio": owner.biography or "",
                 "profileUrl": f"https://www.instagram.com/{owner.username}/",
-                "highestImpressions": views or likes * 12,
+                "highestImpressions": views,
                 "topPostUrl": f"https://www.instagram.com/p/{post.shortcode}/",
                 "topPostCaption": (post.caption or "")[:120],
                 "engagementRate": er,
@@ -275,6 +519,10 @@ class ScanRequest(BaseModel):
     criteria: Dict[str, Any] = {}
 
 
+class ProfileEnrichRequest(BaseModel):
+    candidates: List[Dict[str, Any]] = []
+
+
 @app.get("/health")
 async def health():
     tiktok_ok = False
@@ -284,7 +532,14 @@ async def health():
             tiktok_ok = r.status_code < 500
     except Exception:
         pass
-    return {"ok": True, "service": "beam-api", "tiktokApiReachable": tiktok_ok}
+    return {
+        "ok": True,
+        "service": "beam-api",
+        "version": "2.0.0",
+        "tiktokApiReachable": tiktok_ok,
+        "igCookieConfigured": bool(IG_SESSION_COOKIE or (IG_SESSION_FILE and os.path.exists(IG_SESSION_FILE))),
+        "cachedProfiles": len(_profile_cache),
+    }
 
 
 @app.post("/resolve", dependencies=[Depends(verify_key)])
@@ -341,91 +596,232 @@ async def resolve_videos(req: ResolveRequest):
     return {"ok": True, "results": results}
 
 
-@app.post("/enrich", dependencies=[Depends(verify_key)])
-async def enrich(req: EnrichRequest):
-    results = []
-    for item in req.items:
+async def _enrich_single_item(item: EnrichItem, sem: asyncio.Semaphore) -> Dict[str, Any]:
+    async with sem:
         platform = detect_platform(item.input, item.platformHint)
         handle = extract_handle(item.input, platform)
         is_post = any(seg in item.input.lower() for seg in ["/video/", "/reel/", "/p/", "vt.tiktok.com", "vm.tiktok.com"])
+        err_notes: List[str] = []
+        blocked = False
 
         try:
-            err_notes: List[str] = []
-            if platform == "instagram" and not is_post and handle:
-                prof, ig_err = await asyncio.to_thread(fetch_ig_profile_sync, handle)
+            # Pure profile URL / @handle (not a video post)
+            if not is_post and handle:
+                if platform == "instagram":
+                    prof, ig_err, blocked = await fetch_ig_profile(handle, include_er=False)
+                else:
+                    prof, ig_err, blocked = await fetch_tiktok_profile(handle)
                 if prof:
-                    results.append({
+                    missing = compute_missing_fields(prof.get("followers"), prof.get("avatarUrl"), None)
+                    return {
                         "id": item.id,
                         "ok": True,
-                        "platform": "instagram",
+                        "platform": platform,
                         "inputType": "profile",
                         "handle": prof["handle"],
-                        "displayName": prof["displayName"],
-                        "profileUrl": prof["profileUrl"],
-                        "avatarUrl": prof["avatarUrl"],
-                        "followersCount": prof["followers"],
-                        "status": "fetched",
+                        "displayName": prof.get("displayName") or prof["handle"],
+                        "profileUrl": prof.get("profileUrl") or item.input,
+                        "avatarUrl": prof.get("avatarUrl"),
+                        "followersCount": prof.get("followers"),
+                        "followingCount": prof.get("following"),
+                        "totalLikesCount": prof.get("totalLikes"),
+                        "postCount": prof.get("postCount"),
+                        "postStats": None,
+                        "missingFields": missing,
+                        "status": "rate_limited" if blocked else ("fetched" if not missing else "partial"),
                         "source": "beam_selfhost",
-                        "message": "Live via Instaloader",
-                    })
-                    continue
+                        "message": ig_err or ("Live profile fetched" if not missing else f"Missing: {', '.join(missing)}"),
+                    }
                 if ig_err:
                     err_notes.append(ig_err)
+                if blocked:
+                    return {
+                        "id": item.id,
+                        "ok": False,
+                        "platform": platform,
+                        "inputType": "profile",
+                        "handle": handle,
+                        "followersCount": None,
+                        "avatarUrl": None,
+                        "postStats": None,
+                        "missingFields": ["followersCount", "avatarUrl"],
+                        "status": "rate_limited",
+                        "source": "beam_selfhost",
+                        "message": f"Blocked / rate-limited by {platform}: {ig_err}",
+                    }
 
+            # Video / Reel post lookup + SECOND profile lookup for followers & avatar
             if item.input.startswith(("http://", "https://")):
                 info, ytdlp_err = await run_ytdlp_json(item.input)
                 if info:
-                    author = info.get("uploader_id") or info.get("uploader") or handle or None
+                    author = (info.get("uploader_id") or info.get("uploader") or handle or "").strip().lstrip("@") or None
                     followers = info.get("channel_follower_count")
-                    if platform == "instagram" and author and followers is None:
-                        prof, _ = await asyncio.to_thread(fetch_ig_profile_sync, author.lstrip("@"))
+                    avatar_url = None
+                    following = None
+                    total_likes = None
+                    post_count = None
+                    profile_url = (
+                        f"https://www.instagram.com/{author}/"
+                        if (platform == "instagram" and author)
+                        else (f"https://www.tiktok.com/@{author}" if author else item.input)
+                    )
+
+                    # Second lookup: profile page (cached 24h, jittered 2-5s)
+                    if author:
+                        if platform == "instagram":
+                            prof, p_err, p_blocked = await fetch_ig_profile(author, include_er=False)
+                        else:
+                            prof, p_err, p_blocked = await fetch_tiktok_profile(author)
                         if prof:
-                            followers = prof["followers"]
-                    results.append({
+                            if prof.get("followers") is not None:
+                                followers = prof["followers"]
+                            if prof.get("avatarUrl"):
+                                avatar_url = prof["avatarUrl"]
+                            following = prof.get("following")
+                            total_likes = prof.get("totalLikes")
+                            post_count = prof.get("postCount")
+                        if p_err:
+                            err_notes.append(p_err)
+                        if p_blocked:
+                            blocked = True
+
+                    # savesCount: yt-dlp does not expose saves on IG/TikTok; check only if explicitly present
+                    saves_val = info.get("save_count") if isinstance(info.get("save_count"), (int, float)) else None
+                    post_stats = {
+                        "postUrl": item.input,
+                        "viewsCount": info.get("view_count"),
+                        "likesCount": info.get("like_count"),
+                        "commentsCount": info.get("comment_count"),
+                        "sharesCount": info.get("repost_count"),
+                        "savesCount": saves_val,
+                        "caption": (info.get("description") or info.get("title") or "")[:240],
+                        "thumbnailUrl": info.get("thumbnail") or None,
+                    }
+                    missing = compute_missing_fields(followers, avatar_url, post_stats)
+                    status = "rate_limited" if blocked else ("fetched" if not missing else "partial")
+                    msg_parts = []
+                    if blocked:
+                        msg_parts.append(f"Partial data ({platform} blocked/429)")
+                    elif missing:
+                        msg_parts.append(f"Live via yt-dlp + profile lookup (missing: {', '.join(missing)})")
+                    else:
+                        msg_parts.append("Live via yt-dlp + profile lookup")
+                    if err_notes:
+                        msg_parts.append(" | ".join(err_notes))
+
+                    return {
                         "id": item.id,
                         "ok": True,
                         "platform": platform,
                         "inputType": "post" if is_post else "profile",
                         "handle": author,
                         "displayName": info.get("uploader") or author,
-                        "profileUrl": f"https://www.instagram.com/{author.lstrip('@')}/" if (platform == "instagram" and author) else (f"https://www.tiktok.com/@{author.lstrip('@')}" if author else item.input),
-                        "avatarUrl": info.get("thumbnail"),
+                        "profileUrl": profile_url,
+                        "avatarUrl": avatar_url,
                         "followersCount": followers,
-                        "postStats": {
-                            "postUrl": item.input,
-                            "viewsCount": info.get("view_count"),
-                            "likesCount": info.get("like_count"),
-                            "commentsCount": info.get("comment_count"),
-                            "sharesCount": info.get("repost_count"),
-                            "caption": (info.get("description") or info.get("title") or "")[:240],
-                            "thumbnailUrl": info.get("thumbnail"),
-                        },
-                        "status": "fetched",
+                        "followingCount": following,
+                        "totalLikesCount": total_likes,
+                        "postCount": post_count,
+                        "postStats": post_stats,
+                        "missingFields": missing,
+                        "status": status,
                         "source": "beam_selfhost",
-                        "message": "Live via yt-dlp",
-                    })
-                    continue
+                        "message": " — ".join(msg_parts),
+                    }
                 if ytdlp_err:
                     err_notes.append(ytdlp_err)
+                    if _is_rate_limit_or_block(ytdlp_err):
+                        blocked = True
 
-            results.append({
+            empty_stats = {
+                "postUrl": item.input,
+                "viewsCount": None,
+                "likesCount": None,
+                "commentsCount": None,
+                "sharesCount": None,
+                "savesCount": None,
+                "caption": None,
+                "thumbnailUrl": None,
+            } if is_post else None
+            missing = compute_missing_fields(None, None, empty_stats)
+            return {
                 "id": item.id,
                 "ok": False,
                 "platform": platform,
-                "status": "partial",
+                "inputType": "post" if is_post else "profile",
+                "handle": handle or None,
+                "avatarUrl": None,
+                "followersCount": None,
+                "postStats": empty_stats,
+                "missingFields": missing,
+                "status": "rate_limited" if blocked else "partial",
                 "source": "beam_selfhost",
                 "message": " | ".join(err_notes) if err_notes else "Could not fetch live stats (private, blocked, or rate-limited)",
-            })
+            }
         except Exception as exc:
-            results.append({
+            return {
                 "id": item.id,
                 "ok": False,
                 "platform": platform,
+                "avatarUrl": None,
+                "followersCount": None,
+                "postStats": None,
+                "missingFields": ["followersCount", "avatarUrl"],
                 "status": "error",
                 "source": "beam_selfhost",
-                "message": str(exc)[:140],
-            })
-    return {"ok": True, "results": results}
+                "message": str(exc)[:180],
+            }
+
+
+@app.post("/enrich", dependencies=[Depends(verify_key)])
+async def enrich(req: EnrichRequest):
+    sem = asyncio.Semaphore(MAX_CONCURRENCY)
+    tasks = [_enrich_single_item(item, sem) for item in req.items]
+    results = await asyncio.gather(*tasks)
+    return {"ok": True, "results": list(results)}
+
+
+@app.post("/profile-enrich", dependencies=[Depends(verify_key)])
+async def profile_enrich(req: ProfileEnrichRequest):
+    """Enrich Scan candidates (e.g. from Tavily) with followers, avatarUrl, and engagementRate."""
+    sem = asyncio.Semaphore(MAX_CONCURRENCY)
+
+    async def _enrich_cand(cand: Dict[str, Any]) -> Dict[str, Any]:
+        async with sem:
+            platform = str(cand.get("platform") or "instagram").lower()
+            handle = str(cand.get("handle") or "").strip().lstrip("@")
+            if not handle:
+                return cand
+            if platform == "instagram":
+                prof, err, blocked = await fetch_ig_profile(handle, include_er=True)
+            else:
+                prof, err, blocked = await fetch_tiktok_profile(handle)
+            updated = dict(cand)
+            if prof:
+                if prof.get("followers") is not None:
+                    updated["followers"] = prof["followers"]
+                if prof.get("avatarUrl"):
+                    updated["avatarUrl"] = prof["avatarUrl"]
+                if prof.get("engagementRate") is not None:
+                    updated["engagementRate"] = prof["engagementRate"]
+                if prof.get("bio") and not updated.get("bio"):
+                    updated["bio"] = prof["bio"][:220]
+            missing = []
+            if updated.get("followers") is None:
+                missing.append("followers")
+            if not updated.get("avatarUrl"):
+                missing.append("avatarUrl")
+            if updated.get("engagementRate") is None:
+                missing.append("engagementRate")
+            updated["missingFields"] = missing
+            if blocked:
+                updated["enrichStatus"] = f"rate_limited: {err}"
+            elif err and not prof:
+                updated["enrichStatus"] = err
+            return updated
+
+    enriched = await asyncio.gather(*[_enrich_cand(c) for c in req.candidates[:30]])
+    return {"ok": True, "candidates": list(enriched)}
 
 
 @app.post("/scan", dependencies=[Depends(verify_key)])
@@ -477,13 +873,13 @@ async def scan(req: ScanRequest):
                     "bio": item["bio"][:220],
                     "contact": extract_contacts(item["bio"]),
                     "otherPlatforms": [],
-                    "contentHighlights": [item.get("topPostCaption") or f"Matches #{tag}", f"Est. ER: {item.get('engagementRate') or 0}%"],
+                    "contentHighlights": [item.get("topPostCaption") or f"Matches #{tag}", f"Est. ER: {item.get('engagementRate') or 'N/A'}"],
                     "highestImpressions": item.get("highestImpressions"),
                     "topPostUrl": item.get("topPostUrl") or item["profileUrl"],
                     "topPostCaption": item.get("topPostCaption") or "",
                     "engagementRate": item.get("engagementRate"),
                     "matchScore": 90 if (g == req_gender and req_gender != "any") else 80,
-                    "matchReasons": [f"#{tag}", *( [f"{g} (est.)"] if g != "unknown" else [] )],
+                    "matchReasons": [f"#{tag}", *([f"{g} (est.)"] if g != "unknown" else [])],
                     "source": "beam_selfhost",
                 })
                 if len(candidates) >= limit:
